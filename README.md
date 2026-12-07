@@ -4,7 +4,7 @@ Session risk scoring from device, sensor, and client telemetry.
 
 SignalWatch is a work-in-progress ML engineering project: turn raw session records into features, train a suspicious-session classifier, and replay an unlabelled stream through a resilient scoring pipeline. The focus is deliberate feature engineering, realistic evaluation, and reproducible execution.
 
-**Current status:** initial exploratory data analysis (EDA) is complete, and the account-based split described below has been checked in a dry run. Split manifests, preprocessing, model training, streaming inference, the trained artifact, and the Makefile have not been implemented yet. This README will grow with the implementation.
+**Current status:** initial exploratory data analysis (EDA) and account-disjoint five-fold allocation are implemented. A small splitting function, the saved account-to-fold mapping, and pinned dependencies are included. Preprocessing, model training, streaming inference, the trained artifact, and the Makefile are still to be implemented.
 
 ## Problem formulation
 
@@ -68,66 +68,75 @@ This is an imbalanced classification task. Predicting every session as normal wo
 
 These findings describe structure and data quality. They do not yet establish which features predict suspicious sessions.
 
-## Evaluation split: separate accounts, stratify account groups
+## Evaluation: stratified group cross-validation
 
 ### Why split by account?
 
-The replay stream contains accounts that are absent from the labelled dataset. Evaluation should therefore ask: **can the model score sessions from accounts it has not seen during training?**
+The replay stream contains accounts absent from the labelled dataset. Evaluation should therefore ask: **can the model score sessions from accounts it has not seen during training?**
 
-A random row-level split could place sessions from the same account in both training and evaluation sets. Shared account characteristics could make that evaluation more optimistic than the deployment scenario. Instead, all sessions from an account must belong to exactly one partition.
+A random row-level split could place sessions from the same account in both training and evaluation sets. Shared account characteristics could make that evaluation more optimistic than the deployment scenario. Instead, all sessions from an account belong to one validation fold. In each evaluation round, that fold is held out and the other four supply training data.
 
-Account sizes are reasonably close, so targeting 70%/15%/15% of accounts should also yield similar session proportions. Exact session percentages are secondary to keeping accounts disjoint.
+`stream_sessions.csv` remains untouched: it has no labels available to us and is used for pipeline replay. There is no additional fixed local test set; model-development results will come from cross-validation on the labelled CSV.
 
-### Why stratify accounts?
+### Why StratifiedGroupKFold with five folds?
 
-Randomly splitting accounts without considering labels could allocate most suspicious sessions to a single partition: six accounts hold 90.2% of all positives. Merely balancing accounts with any suspicious session would also be insufficient, because an account with one positive is not equivalent to one with 126 positives.
+Six accounts hold 90.2% of all positives, so random group allocation could produce substantially different class proportions. We use scikit-learn's [StratifiedGroupKFold](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.StratifiedGroupKFold.html) to keep accounts disjoint while attempting to preserve session-level class proportions.
 
-For splitting only, accounts are grouped by their observed suspicious-session rate:
+The configuration is `n_splits=5`, `shuffle=True`, `random_state=42`, with `y=label` and `groups=account_id`. Five folds provide an approximately **80% train / 20% validation** split in each round while evaluating different held-out accounts. Exact session proportions and class balance are not guaranteed because accounts must remain intact. With only six accounts contributing most positives, individual validation folds may depend strongly on one account; per-fold results and their variation will be reported.
 
-| Account stratum | Definition | Total accounts | Train | Validation | Test |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Normal only | Rate = 0 | 86 | 60 | 13 | 13 |
-| Low suspicious rate | 0 < rate < 0.5 | 48 | 34 | 7 | 7 |
-| High suspicious rate | Rate >= 0.5 | 6 | 4 | 1 | 1 |
-| **Total** | | **140** | **98** | **21** | **21** |
+The splitter uses session labels and account groups directly. There are no hand-written account strata or allocation quotas.
 
-The 0.5 boundary lies in the large observed gap between the low-rate and high-rate groups. It is an allocation rule, not a model decision threshold or an account-level prediction target.
+### Reproduce the folds
 
-### Deterministic allocation procedure
+Prerequisite: **Python 3.12**. From the project root, create a virtual environment:
 
-1. Aggregate session count and suspicious-session count per account.
-2. Assign each account to one of the three strata above.
-3. Create one Python `random.Random(42)` generator. Process strata in this fixed order: high suspicious rate, low suspicious rate, normal only.
-4. Within each stratum, sort account IDs lexicographically, then shuffle them with that generator.
-5. Assign the first accounts to train, the next to validation, and the remainder to test, using the allocation counts above.
-6. Assign every session according to its account's partition.
-7. Verify pairwise-disjoint account sets, complete coverage without duplicated assignments, and both labels in each partition.
+```sh
+python -m venv .venv
+```
 
-The seed was fixed before inspecting model performance; it was not selected by comparing model scores. The implementation will persist account-to-partition assignments so later runs reuse the same split.
+On Linux/macOS:
 
-Using labels to stratify a split is distinct from supplying labels to the model: account suspicious rates and strata are allocation metadata only, and will not become predictive features.
+```sh
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/create_folds.py
+```
 
-### Checked dry-run distribution
+On Windows PowerShell:
 
-| Partition | Accounts | Sessions | Share of sessions | Normal | Suspicious | Suspicious rate |
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts/create_folds.py
+```
+
+The script reads the labelled CSV, calls `create_folds(sessions, n_splits=5, seed=42)`, and saves [data/splits/account_folds.csv](data/splits/account_folds.csv). The function returns a dictionary mapping each account to its validation fold (0 through 4). It checks that train and validation accounts do not overlap and that every account receives a fold.
+
+For round `k`, join the mapping to sessions by `account_id`: `validation_fold == k` selects validation and `validation_fold != k` selects train. Keep the fold column out of model features. The original CSV is not copied into separate training files.
+
+Reproduction uses the original CSV row order, seed 42, and the pinned versions in [requirements.txt](requirements.txt). The seed was not chosen by comparing model performance. No preprocessing or model fitting occurs in this script.
+
+### Generated fold distribution
+
+Each fold is held out once; its other four folds supply training data. The checked distribution is:
+
+| Validation fold | Train sessions | Validation accounts | Validation sessions | Validation share | Validation suspicious | Suspicious rate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Train | 98 | 10,790 | 70.21% | 10,372 | 418 | 3.87% |
-| Validation | 21 | 2,295 | 14.93% | 2,160 | 135 | 5.88% |
-| Test | 21 | 2,283 | 14.86% | 2,190 | 93 | 4.07% |
+| 0 | 12,369 | 27 | 2,999 | 19.51% | 121 | 4.03% |
+| 1 | 12,300 | 28 | 3,068 | 19.96% | 116 | 3.78% |
+| 2 | 12,219 | 29 | 3,149 | 20.49% | 173 | 5.49% |
+| 3 | 12,304 | 28 | 3,064 | 19.94% | 101 | 3.30% |
+| 4 | 12,280 | 28 | 3,088 | 20.09% | 135 | 4.37% |
 
-All 140 accounts and 15,368 sessions are retained, with no account overlap. These counts describe the checked allocation; split files have not yet been created.
+All 140 accounts and 15,368 sessions are retained. Fold 2 contains two of the six dominant positive accounts; each other fold contains one. Validation suspicious rates range from 3.30% to 5.49%, reflecting the label concentration and indivisible account groups. Detailed diagnostic-report generation is not part of the splitting script.
 
-Validation receives `acct_0003`, which contains 126 suspicious sessions; test receives `acct_0145`, which contains 83. This explains why the positive rates are not identical. Accounts will not be fragmented or sessions discarded to force matching rates. Differences in prevalence must be considered when interpreting precision and selecting a threshold.
+### Evaluation procedure and limitations
 
-### Partition roles and limitations
+For each round, fit a fresh preprocessing/model pipeline using only its training accounts, then evaluate on its validation accounts. Report per-fold metrics and their variation; do not select the model from the easiest or highest-scoring fold.
 
-- **Train:** fit imputers, scalers, encoders, and the classifier.
-- **Validation:** compare a small number of feature/preprocessing choices and select an operating threshold if required.
-- **Test:** evaluate once choices are finalized; do not use it to tune features, thresholds, or the split.
+After feature and configuration choices are finalized, a fresh pipeline can be fitted on all labelled sessions to create the inference artifact. Its training performance will not be presented as held-out performance. If cross-validation guides those choices, its scores are development estimates, not an independent final test result; external stream labels are held by the evaluators.
 
-Each evaluation partition contains only one account from the high-rate stratum. In test, that account contributes **83 of 93 positives**. Performance can therefore depend substantially on the particular held-out account; hundreds of positive sessions should not be interpreted as hundreds of independent account contexts. Group-aware cross-validation on development data could provide an additional stability check if time permits.
+The number of accounts contributing most positives remains small. Fold performance may vary with held-out account characteristics, and hundreds of suspicious sessions do not represent hundreds of independent account contexts. Differences in prevalence also matter when interpreting precision and choosing thresholds.
 
-This split evaluates generalization to unseen accounts. It is not a temporal holdout and does not independently establish robustness to future distribution shifts.
+This evaluation targets unseen accounts. It is not a temporal holdout and does not independently establish robustness to future distribution shifts.
 
 ## Initial feature and preprocessing decisions
 
@@ -145,12 +154,12 @@ The following choices are planned, not fitted transformations:
 | `client_ua` | Extract app version; use existing OS/channel columns | Normalize client formatting without duplicating identical OS/channel features |
 | Other numeric/categorical columns | Keep as initial candidates; determine scaling/encoding on train | Inspect rather than infer usefulness from column names alone |
 
-Every learned preprocessing parameter must be fitted on train and reused unchanged for validation, test, and inference. A valid payload with an absent sensor must be distinguished from a malformed payload that could not be parsed. Production-facing error handling will be specified when implementing the streaming pipeline.
+During cross-validation, every learned preprocessing parameter must be fitted on that round's train partition and reused unchanged for its validation partition. For the final artifact, preprocessing is refitted together with the model on all labelled development data. A valid payload with an absent sensor must be distinguished from a malformed payload that could not be parsed. Production-facing error handling will be specified when implementing the streaming pipeline.
 
 ## Next steps
 
-1. Implement and persist the checked account split, including its integrity checks and distribution summary.
-2. Build shared feature extraction and training-only preprocessing.
+1. Use the saved fold manifest to build shared feature extraction and training-only preprocessing.
+2. Verify preprocessing is fitted independently inside each cross-validation round.
 3. Train a simple baseline and evaluate with imbalance-aware metrics and explicit threshold trade-offs.
 4. Package the model and preprocessing together, implement resilient stream replay, and document failures and outputs.
 5. Add pinned application dependencies, a Makefile, exact execution instructions, and a clean-environment verification.
