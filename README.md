@@ -4,7 +4,7 @@ Session risk scoring from device, sensor, and client telemetry.
 
 SignalWatch is a work-in-progress ML engineering project: turn raw session records into features, train a suspicious-session classifier, and replay an unlabelled stream through a resilient scoring pipeline. The focus is deliberate feature engineering, realistic evaluation, and reproducible execution.
 
-**Current status:** initial exploratory data analysis (EDA) and account-disjoint five-fold allocation are implemented. A small splitting function, the saved account-to-fold mapping, and pinned dependencies are included. Preprocessing, model training, streaming inference, the trained artifact, and the Makefile are still to be implemented.
+**Current status:** initial exploratory data analysis (EDA), account-disjoint five-fold allocation, and shared feature extraction are implemented. The notebook imports the same parsers used by feature extraction and includes a feature preview. Learned preprocessing, model training, streaming inference, the trained artifact, and the Makefile are still to be implemented.
 
 ## Problem formulation
 
@@ -17,22 +17,6 @@ The intended scoring point is when the session record and its summary statistics
 
 `sessions_train.csv` supplies labelled data for development. `stream_sessions.csv` supplies unlabelled sessions from different accounts for replay. Stream labels are not available for model selection or evaluation in this repository.
 
-## Run the initial EDA
-
-The EDA code was checked locally with **Python 3.12.8 and pandas 3.1.2**. A Python notebook frontend and a working Python kernel are prerequisites; the notebook environment itself is not yet packaged as a reproducible application environment. The saved notebook also contains a Colab run using Python 3.12.12.
-
-1. Open this repository in VS Code or Jupyter and select a Python kernel.
-2. Install pandas into that kernel's environment if needed:
-
-   ```sh
-   python -m pip install pandas==3.1.2
-   ```
-
-3. Open [notebooks/01_eda.ipynb](notebooks/01_eda.ipynb), set the kernel's working directory to the project root, and run all cells from top to bottom. The notebook reads `sessions_train.csv` relative to the kernel's working directory. In Colab, upload that CSV to the runtime's working directory first.
-
-Expected output includes schema and missing-value checks, label counts, an `account_summary` table, and inspections of timestamps, sensor payloads, permissions, and client strings. The notebook reads the labelled CSV without modifying it. Saved outputs are also included for inspection.
-
-Full application setup and execution commands will be documented when the training and streaming components exist.
 
 ## Findings from the initial EDA
 
@@ -140,7 +124,7 @@ This evaluation targets unseen accounts. It is not a temporal holdout and does n
 
 ## Initial feature and preprocessing decisions
 
-The following choices are planned, not fitted transformations:
+Feature extraction is implemented below; imputation, encoding, scaling and model fitting are the next step:
 
 | Source | Initial treatment | Reason |
 | --- | --- | --- |
@@ -148,17 +132,43 @@ The following choices are planned, not fitted transformations:
 | `sensor_consistency`, `battery_level` | Training-set median plus a missing-value indicator | Keep sessions and distinguish observed from imputed values |
 | `sensor_payload` | Per-sensor `mean`, `var`, `n`, presence flag, and sensor-type count | Preserve sensor-specific statistics and absence information |
 | Absent sensor statistics | Impute each feature with its training-set median; retain the sensor's presence flag | Missing readings are not measured zeros; imputation does not reconstruct unobserved measurements |
-| `event_ts` | Extract UTC hour and weekday; consider cyclic hour encoding | Represent time explicitly without using the raw string or absolute timestamp |
-| `hour_of_day` | Retain separately as reported hour | Its relationship to UTC time is unresolved; compare usefulness on validation |
+| `event_ts` | Extract UTC hour as sine/cosine and weekday as a one-hot categorical feature | Represent cyclic time without using the raw string or absolute timestamp |
+| `hour_of_day` | Retain separately as reported hour, encoded as sine/cosine | Its relationship to UTC time is unresolved; compare usefulness on validation |
 | `granted_permissions` | Normalize tokens; binary permission flags and unique-permission count | Convert list structure into interpretable features |
-| `client_ua` | Extract app version; use existing OS/channel columns | Normalize client formatting without duplicating identical OS/channel features |
-| Other numeric/categorical columns | Keep as initial candidates; determine scaling/encoding on train | Inspect rather than infer usefulness from column names alone |
+| `client_ua` | Extract version major/minor/patch; initially one-hot encode each component and use existing OS/channel columns | Normalize client formatting without assuming a linear relationship between version numbers and risk |
+| `connection_type`, `os_family`, `app_build_channel` | One-hot encode; ignore unseen categories without failing inference | These categories have no inherent numeric order |
+| Other numeric columns | Keep as initial candidates; standardize continuous/count features for a logistic-regression baseline | Avoid treating feature scale as importance or dropping columns based only on their names |
 
 During cross-validation, every learned preprocessing parameter must be fitted on that round's train partition and reused unchanged for its validation partition. For the final artifact, preprocessing is refitted together with the model on all labelled development data. A valid payload with an absent sensor must be distinguished from a malformed payload that could not be parsed. Production-facing error handling will be specified when implementing the streaming pipeline.
 
+### Shared feature extraction from EDA
+
+[scripts/features.py](scripts/features.py) contains the sensor, permission and UA parsers developed in the notebook. The notebook imports these functions instead of keeping separate copies. Sensor-statistic checks are also shared, and UTC timestamps use the same `pd.to_datetime(..., errors='coerce', utc=True)` parsing as the EDA.
+
+`extract_features(sessions, include_sensors=True)` accepts a pandas DataFrame and returns one feature row per input row, preserving its index. The output has **71 columns before encoding**, or **38** with `include_sensors=False`. Existing numeric measurements such as `handshake_ms` are retained; IDs, labels and fold assignments are excluded. Version components and weekday remain categorical, and numeric missing values remain missing. There is no file I/O, learned imputation, encoding, scaling or model fitting in this module.
+
+The function raises `ValueError` for missing/invalid timestamps, unparseable or non-object sensor JSON, and invalid statistics for known sensors. A valid payload with an absent sensor instead yields a presence flag of 0 and NaN statistics. The future stream consumer must handle these record errors without stopping the stream.
+
+The notebook's final section previews extracted features. Run it from the project root or `notebooks` with the dependencies in `requirements.txt`. In Colab, include `sessions_train.csv` and `scripts/features.py` in the runtime, preserving the `scripts` directory. Shared code was checked locally with Python 3.12.8 and pandas 3.1.2.
+
+### Planned sensor feature ablation
+
+Sensor absence is structural missingness in the extracted representation, not a measured zero. For each of the eight sensor types, extract its `mean`, `var`, `n` and a presence flag; also count reporting sensor types. This produces **24 numeric statistics, 8 presence flags, and 1 count**. Absent statistics initially remain missing and are imputed with the corresponding feature's median learned from valid values in that round's training partition. The presence flag distinguishes an imputed value from an observed one. Imputation does not reconstruct unavailable sensor measurements.
+
+Compare two initial experiments on the same saved five-fold mapping:
+
+| Experiment | Input features | Question |
+| --- | --- | --- |
+| Without JSON sensor features | All other planned features; retain the separate CSV column `sensor_consistency` | What can the baseline achieve without the JSON-derived group? |
+| With JSON sensor features | The same inputs plus all 33 JSON-derived sensor features | Does this group improve validation performance despite sensor absence? |
+
+Keep the classifier, configuration, threshold policy, and treatment of shared features fixed. Fit preprocessing separately on each training partition. The planned baseline is Logistic Regression with L2 regularization. Compare average precision (AP) per fold and its mean, alongside precision and recall at a fixed initial threshold of 0.5; inspect paired changes across folds rather than only the best score. These experiments have not been run yet.
+
+If the result needs interpretation, an optional third experiment can add only the 8 presence flags and sensor count. Comparing it with the other two helps distinguish the contribution of availability information from the numeric sensor statistics. This is a group-wise **feature ablation study** supporting quantitative feature selection, not proof that an individual feature is causally related to suspicious behavior. Choices made using these results remain validation-based development choices.
+
 ## Next steps
 
-1. Use the saved fold manifest to build shared feature extraction and training-only preprocessing.
+1. Build training-only preprocessing and the model pipeline around shared feature extraction and the saved fold manifest.
 2. Verify preprocessing is fitted independently inside each cross-validation round.
 3. Train a simple baseline and evaluate with imbalance-aware metrics and explicit threshold trade-offs.
 4. Package the model and preprocessing together, implement resilient stream replay, and document failures and outputs.
