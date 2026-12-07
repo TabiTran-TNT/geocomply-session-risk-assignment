@@ -1,0 +1,22 @@
+# Python and notebook runtime files
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local environments and credentials
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Generated local outputs; trained model artifacts will be tracked explicitly
+outputs/
+logs/
+
+# Operating system files
+.DS_Store
+Thumbs.db
