@@ -2,7 +2,7 @@
 
 Session-level risk scoring from device, sensor, and client telemetry.
 
-**Status:** Part 1 is implemented: EDA, feature engineering, account-disjoint evaluation, and a trained model artifact. Stream replay, resilient scoring, and the Makefile are still pending.
+**Status:** Part 1 is implemented, together with Redis setup and a CSV replay producer. The scoring consumer and Makefile are still pending.
 
 ## How to run it
 
@@ -33,6 +33,27 @@ The included fold mapping can optionally be regenerated. Training prints five-fo
 - `reports/cv_metrics.csv` and `reports/evaluation.png`: validation results.
 - `outputs/cv_predictions.csv`: one held-out risk score per labelled session; ignored by Git.
 - `models/model.joblib`: the final fitted pipeline and threshold, included in the repository.
+
+### Replay sessions into Redis
+
+With Docker running and Python dependencies installed, run from the project root (PowerShell):
+
+```powershell
+docker compose up -d redis
+.\.venv\Scripts\python.exe -m scripts.producer
+```
+
+The producer appends raw rows to the stream and prints progress and a final count. Configuration is read from shell environment variables in [src/config.py](src/config.py):
+
+| Variable | Default |
+| --- | --- |
+| `REDIS_URL` | `redis://localhost:6379/0`; the fallback port follows `REDIS_PORT` when set |
+| `REDIS_PORT` | `6379`; also controls the Compose host port |
+| `REDIS_STREAM` | `sessions` |
+| `STREAM_CSV` | `stream_sessions.csv`; relative paths resolve from the project root |
+| `REPLAY_RATE` | `10` rows/second; `0` disables pacing |
+
+For example, set `$env:REPLAY_RATE = "100"` before running the producer. Each run appends to the existing stream. The worker will handle validation and scoring; this command currently demonstrates ingestion only.
 
 ## The model
 
@@ -118,7 +139,7 @@ One scikit-learn pipeline keeps preprocessing within each training fold and redu
 
 ### Streaming and failure handling: pending
 
-**No stream consumer exists yet.** It will load the artifact at startup. Replay, scored output, backpressure design, and the Makefile remain to be implemented.
+**No stream consumer exists yet.** Redis and raw-row replay are implemented. The consumer will load the artifact at startup; scored output, backlog handling, and the Makefile remain to be implemented.
 
 Feature extraction raises `ValueError` for bad timestamps, sensor JSON, or known-sensor statistics. Sensor absence is imputed; non-numeric telemetry is coerced to missing. Per-record error isolation, model-load failure behavior, and recovery from consumer lag are **not implemented yet**.
 
