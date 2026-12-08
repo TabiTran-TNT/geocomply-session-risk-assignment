@@ -2,13 +2,15 @@
 
 Session-level risk scoring from device, sensor, and client telemetry.
 
-**Status:** Part 1 is implemented, together with Redis setup and a CSV replay producer. The scoring consumer and Makefile are still pending.
+**Status:** Training, Redis replay, consumer-group scoring, SQLite output, and CSV export are implemented. Packaging the Python services, the Makefile, and clean-checkout verification remain Part 3 work.
 
 ## How to run it
 
 Built with **Python 3.12.8 on Windows**. Install Python first; project dependencies and their versions are pinned in [requirements.txt](requirements.txt).
 
-End-to-end streaming commands will be added with Parts 2 and 3. These commands reproduce **model development only**; the eventual consumer will use the included artifact without retraining.
+The consumer uses the included model artifact without retraining. Install the pinned dependencies into a Python 3.12 virtual environment first; Docker with Compose is needed for Redis. Python service containers and Makefile commands will follow in Part 3.
+
+### Optional model development
 
 From the repository root, on Windows PowerShell:
 
@@ -34,16 +36,32 @@ The included fold mapping can optionally be regenerated. Training prints five-fo
 - `outputs/cv_predictions.csv`: one held-out risk score per labelled session; ignored by Git.
 - `models/model.joblib`: the final fitted pipeline and threshold, included in the repository.
 
-### Replay sessions into Redis
+### Run the stream locally
 
-With Docker running and Python dependencies installed, run from the project root (PowerShell):
+From the project root, start Redis and the consumer in one PowerShell terminal:
 
 ```powershell
 docker compose up -d redis
+.\.venv\Scripts\python.exe -m scripts.consumer
+```
+
+In another terminal, replay the CSV:
+
+```powershell
+$env:REPLAY_RATE = "100"
 .\.venv\Scripts\python.exe -m scripts.producer
 ```
 
-The producer appends raw rows to the stream and prints progress and a final count. Configuration is read from shell environment variables in [src/config.py](src/config.py):
+Use the same `REDIS_STREAM` in both terminals. If the producer has already populated that stream, start the consumer directly. A new group starts at `0`, so existing messages are included. The consumer prints `Ready`, progress, rejections, and an idle summary; it stays running to accept more sessions. Stop it with Ctrl+C.
+
+With the supplied CSV, a fresh stream/group/output database should produce **4,422 scored and 8 rejected sessions**. Export a snapshot from another terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.export_results
+docker compose exec redis redis-cli XPENDING sessions scorers
+```
+
+Outputs are `outputs/scored_sessions.sqlite3`, `outputs/scored_sessions.csv`, and `outputs/rejected_sessions.csv`. The scored CSV includes `session_id` and `risk_score`; rejected rows include the reason and raw payload. Pending should reach zero after processing. Configuration comes from shell environment variables in [scripts/config.py](scripts/config.py):
 
 | Variable | Default |
 | --- | --- |
@@ -52,8 +70,15 @@ The producer appends raw rows to the stream and prints progress and a final coun
 | `REDIS_STREAM` | `sessions` |
 | `STREAM_CSV` | `stream_sessions.csv`; relative paths resolve from the project root |
 | `REPLAY_RATE` | `10` rows/second; `0` disables pacing |
+| `MODEL_PATH` | `models/model.joblib` |
+| `OUTPUT_DB` | `outputs/scored_sessions.sqlite3` |
+| `CONSUMER_GROUP` | `scorers` |
+| `CONSUMER_NAME` | `worker-1`; use distinct names for concurrent consumers |
+| `CLAIM_IDLE_MS` | `60000`; pending messages become eligible for reclaim after this idle time |
 
-For example, set `$env:REPLAY_RATE = "100"` before running the producer. Each run appends to the existing stream. The worker will handle validation and scoring; this command currently demonstrates ingestion only.
+Paths resolve from the project root. Each producer run appends messages. Output keeps the first outcome per stream/session; preserve the SQLite database together with Redis progress. To rescore an existing stream with another model, use a new group and output database. Set matching `OUTPUT_DB` values for the consumer and exporter when overriding the default.
+
+Run the focused validation and ACK-ordering checks with `python -m unittest discover -s tests -v`; they do not require Redis.
 
 ## The model
 
@@ -137,10 +162,25 @@ all labelled sessions -> fresh pipeline fit -> models/model.joblib
 
 One scikit-learn pipeline keeps preprocessing within each training fold and reduces training/inference mismatches. The artifact includes fitted preprocessing, the classifier, and threshold; loading requires `scripts/features.py` and compatible dependencies. This is simple, but couples the artifact to Python and the project code.
 
-### Streaming and failure handling: pending
+### Streaming architecture and failure handling
 
-**No stream consumer exists yet.** Redis and raw-row replay are implemented. The consumer will load the artifact at startup; scored output, backlog handling, and the Makefile remain to be implemented.
+```text
+CSV -> producer -> Redis Stream -> consumer group / Python worker
+                                        | load model once at startup
+                                        | validate -> predict or reject
+                                        v
+                                  SQLite commit -> XACK
+                                        |
+                                  CSV snapshot export
+```
 
-Feature extraction raises `ValueError` for bad timestamps, sensor JSON, or known-sensor statistics. Sensor absence is imputed; non-numeric telemetry is coerced to missing. Per-record error isolation, model-load failure behavior, and recovery from consumer lag are **not implemented yet**.
+Redis Streams decouples replay from inference and tracks pending deliveries. One Python worker reuses the trained pipeline; SQLite provides transactional output without another database service. This keeps deployment small, trading away distributed redundancy and parallel write capacity.
 
-Production would also require schema validation, monitoring, durable progress/replay, model versioning, load testing, drift detection, and a cost-based threshold. Streaming design and trade-offs at 100x volume belong to Part 2; clean-checkout verification and end-to-end commands belong to Part 3.
+- **Bad record:** validate raw fields before numeric coercion. Invalid timestamps, sensor JSON/statistics, and non-numeric or non-finite telemetry are saved as rejected with no risk score, then ACKed. Expected battery/consistency missingness and absent sensors remain imputable. Validation reuses the EDA sensor checks; unexpected model errors are not treated as bad data.
+- **Model cannot load:** fail at startup before receiving messages. No retraining occurs during scoring.
+- **Crash after delivery:** `XAUTOCLAIM` scans for abandoned pending messages. New-message reads alone would not recover them.
+- **Crash after commit but before ACK:** redelivery is safe for stored output: unique stream/message and stream/session keys prevent duplicate rows. This is at-least-once processing with deduplicated output, not an exactly-once transaction across Redis and SQLite.
+- **Storage or Redis failure:** an escaping infrastructure error stops the worker. No ACK is sent for an outcome that failed to commit; restart the worker after fixing the failure.
+- **Consumer falls behind:** messages remain in Redis; inspect group lag/pending and reduce replay rate. Stream retention is unbounded in this prototype. Redis uses AOF with a volume; `everysec` persistence still allows recent data loss under abrupt failures.
+
+Before production, add bounded retention/backlog policies, monitoring and alerts, stronger availability/backups, model/schema versioning, drift checks, a cost-based threshold, and load tests. At 100x input rate, measure preprocessing and per-record commit costs before choosing batching or additional workers; a shared database would be needed beyond this single-worker SQLite design. Makefile and clean-environment verification remain unfinished.
