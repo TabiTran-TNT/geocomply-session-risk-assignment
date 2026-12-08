@@ -70,7 +70,7 @@ def sensor_stat_issue(value, stat):
     return None
 
 
-def extract_features(sessions, include_sensors=True):
+def extract_features(sessions):
     """Return one feature row per input row, preserving its index.
 
     Sensor absence remains NaN. Invalid sensor payloads/statistics or timestamps
@@ -83,14 +83,12 @@ def extract_features(sessions, include_sensors=True):
     for column in ['sensor_consistency', 'battery_level']:
         features[f'{column}_missing'] = features[column].isna().astype(int)
 
-    # Same UTC parsing and reported-hour conversion as the EDA timestamp cell.
+    # Same UTC parsing as EDA; event_ts is the sole time source for features.
     event_time = pd.to_datetime(sessions['event_ts'], errors='coerce', utc=True)
-    reported_hour = pd.to_numeric(sessions['hour_of_day'], errors='coerce')
     if event_time.isna().any():
         raise ValueError('Missing or invalid event_ts.')
-    for name, hour in [('event_hour', event_time.dt.hour), ('reported_hour', reported_hour)]:
-        features[f'{name}_sin'] = np.sin(2 * np.pi * hour / 24)
-        features[f'{name}_cos'] = np.cos(2 * np.pi * hour / 24)
+    features['event_hour_sin'] = np.sin(2 * np.pi * event_time.dt.hour / 24)
+    features['event_hour_cos'] = np.cos(2 * np.pi * event_time.dt.hour / 24)
     features['event_weekday'] = event_time.dt.day_of_week.astype(str)
 
     permission_sets = sessions['granted_permissions'].map(permission_tokens).map(set)
@@ -100,37 +98,29 @@ def extract_features(sessions, include_sensors=True):
         )
     features['permission_count'] = permission_sets.map(len)
 
-    ua_extracted = pd.DataFrame(
-        sessions['client_ua'].map(inspect_client_ua).tolist(), index=sessions.index
+    # Version was excluded after grouped validation; its EDA parser stays shared above.
+    # Keep parser failures distinct from valid JSON with an absent sensor.
+    inspections = sessions['sensor_payload'].map(inspect_sensor_payload)
+    sensor_rows = []
+    for row_index, (status, payload) in inspections.items():
+        if status != 'ok':
+            raise ValueError(f'Invalid sensor_payload at row {row_index}: {status}.')
+        sensor_features = {}
+        for sensor in SENSORS:
+            present = sensor in payload
+            sensor_features[f'{sensor}_present'] = int(present)
+            stats = payload.get(sensor, {})
+            if not isinstance(stats, dict):
+                raise ValueError(f'Invalid {sensor} statistics at row {row_index}.')
+            for stat in ['mean', 'var', 'n']:
+                value = stats.get(stat, np.nan)
+                if present and sensor_stat_issue(value, stat):
+                    raise ValueError(f'Invalid {sensor}.{stat} at row {row_index}.')
+                sensor_features[f'{sensor}_{stat}'] = float(value)
+        sensor_features['sensor_count'] = len(payload)
+        sensor_rows.append(sensor_features)
+    features = pd.concat(
+        [features, pd.DataFrame(sensor_rows, index=sessions.index)], axis=1
     )
-    for position, part in enumerate(['major', 'minor', 'patch']):
-        features[f'version_{part}'] = ua_extracted['ua_version'].map(
-            lambda value: value.split('.')[position] if value else None
-        )
-
-    if include_sensors:
-        # Keep parser failures distinct from valid JSON with an absent sensor.
-        inspections = sessions['sensor_payload'].map(inspect_sensor_payload)
-        sensor_rows = []
-        for row_index, (status, payload) in inspections.items():
-            if status != 'ok':
-                raise ValueError(f'Invalid sensor_payload at row {row_index}: {status}.')
-            sensor_features = {}
-            for sensor in SENSORS:
-                present = sensor in payload
-                sensor_features[f'{sensor}_present'] = int(present)
-                stats = payload.get(sensor, {})
-                if not isinstance(stats, dict):
-                    raise ValueError(f'Invalid {sensor} statistics at row {row_index}.')
-                for stat in ['mean', 'var', 'n']:
-                    value = stats.get(stat, np.nan)
-                    if present and sensor_stat_issue(value, stat):
-                        raise ValueError(f'Invalid {sensor}.{stat} at row {row_index}.')
-                    sensor_features[f'{sensor}_{stat}'] = float(value)
-            sensor_features['sensor_count'] = len(payload)
-            sensor_rows.append(sensor_features)
-        features = pd.concat(
-            [features, pd.DataFrame(sensor_rows, index=sessions.index)], axis=1
-        )
 
     return features
