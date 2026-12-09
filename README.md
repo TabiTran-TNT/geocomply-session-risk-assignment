@@ -2,17 +2,86 @@
 
 Session-level risk scoring from device, sensor, and client telemetry.
 
-**Status:** Training, Redis replay, consumer-group scoring, SQLite output, and CSV export are implemented. Packaging the Python services, the Makefile, and clean-checkout verification remain Part 3 work.
-
 ## How to run it
 
-Built with **Python 3.12.8 on Windows**. Install Python first; project dependencies and their versions are pinned in [requirements.txt](requirements.txt).
+**Prerequisites:** Docker with the Compose plugin (or Docker Desktop in Linux-container mode), GNU Make, and internet access for the first image build. Start Docker before running commands. Host Python is not required for the container pipeline. The image uses **Python 3.12.8**, Redis is **7.4.12**, and Python dependencies are pinned in [requirements.txt](requirements.txt).
 
-The consumer uses the included model artifact without retraining. Install the pinned dependencies into a Python 3.12 virtual environment first; Docker with Compose is needed for Redis. Python service containers and Makefile commands will follow in Part 3.
+Install Docker using the [official platform instructions](https://docs.docker.com/get-started/get-docker/). On Windows, if Docker or Make is missing, PowerShell installation commands are:
 
-### Optional model development
+```powershell
+winget install --id Docker.DockerDesktop --exact
+winget install --id GnuWin32.Make --exact
+```
 
-From the repository root, on Windows PowerShell:
+Open Docker Desktop and a new terminal after installation. If GnuWin32 Make is not on PATH, add it for that PowerShell session with `$env:Path += ";${env:ProgramFiles(x86)}\GnuWin32\bin"`.
+
+From a fresh checkout, open a terminal in the repository root and run, in order:
+
+```sh
+docker version
+docker compose version
+make --version
+make run
+```
+
+`make run` builds the Python image, waits for healthy Redis, and starts one consumer and a one-shot producer. It uses the included [model artifact](models/model.joblib); **no retraining is required**. Logs stay attached to the terminal. The producer sends 4,430 rows and exits normally; the consumer keeps running. A service that exits with an error stops the Compose run.
+
+On the supplied CSV with fresh state, expect **4,422 scored and 8 rejected sessions**, followed by a consumer idle summary. The malformed sessions are logged and processing continues. After this summary, open another terminal in the same checkout and run:
+
+```sh
+make export
+```
+
+Inspect these host files:
+
+- `outputs/scored_sessions.csv`: includes `session_id` and `risk_score`.
+- `outputs/rejected_sessions.csv`: includes the reason and raw payload.
+
+The continuously updated SQLite database lives in Docker's `app_data` volume at `/data/scored_sessions.sqlite3`; CSV files are exported snapshots. Keeping database locking inside Linux avoids cross-platform file-locking issues with Windows bind mounts.
+
+Other commands:
+
+| Command | Purpose |
+| --- | --- |
+| `make status` | Show running and exited services; producer exit code 0 is normal |
+| `make logs` | Follow the latest consumer logs |
+| `make test` | Build and run five focused validation/ACK-ordering tests without Redis |
+| `make stop` | Stop and remove containers; keep Redis/SQLite volumes and output files |
+
+For Redis diagnostics with default names:
+
+```sh
+docker compose exec redis redis-cli XINFO GROUPS sessions
+docker compose exec redis redis-cli XPENDING sessions scorers
+```
+
+Lag and pending should reach zero after processing. Ctrl+C in the `make run` terminal stops the attached run; `make stop` removes its containers. Starting again replays the file and resumes pending work, while output keys prevent duplicate rows. Preserve SQLite together with Redis progress. To rescore with another model, use a new group and output database.
+
+### Configuration
+
+Compose reads shell variables or an optional project-root `.env`. Native Python reads shell variables through [scripts/config.py](scripts/config.py). Defaults work without creating a config file.
+
+| Variable | Container default |
+| --- | --- |
+| `REDIS_URL` | `redis://redis:6379/0`; native Python defaults to localhost and `REDIS_PORT` |
+| `REDIS_PORT` | `6379`, bound to host loopback |
+| `REDIS_STREAM` | `sessions` |
+| `REPLAY_RATE` | `100` rows/second; native Python defaults to `10`; `0` disables pacing |
+| `STREAM_CSV` | `stream_sessions.csv` |
+| `MODEL_PATH` | `models/model.joblib` |
+| `OUTPUT_DB` | `/data/scored_sessions.sqlite3`; native Python defaults to `outputs/scored_sessions.sqlite3` |
+| `EXPORT_DIR` | `outputs` |
+| `CONSUMER_GROUP` | `scorers` |
+| `CONSUMER_NAME` | `worker-1` |
+| `CLAIM_IDLE_MS` | `60000`; idle pending messages become eligible for reclaim |
+
+Relative container paths resolve from `/app`. SQLite is persisted under `/data`; `./outputs` is mounted at `/app/outputs` for exported CSVs. Use the same settings in each terminal; `.env` is convenient for this. For native Python, start Redis with `docker compose up -d redis`, use the localhost Redis URL, and run `python -m scripts.consumer` / `python -m scripts.producer` in separate terminals after installing the pinned requirements.
+
+Verified using an isolated checkout with the pending changes applied, fresh Redis/SQLite volumes, and Linux containers: 4,422 scored, 8 rejected, zero lag/pending, CSV exports, and all five tests passed. Tested with Docker Engine 29.9.2, Compose 5.6.1, and GNU Make 3.81. The included model was not retrained.
+
+### Optional training
+
+Training is separate from running the stream. With Python 3.12.8, these PowerShell commands reproduce CV and replace the model artifact:
 
 ```powershell
 python -m venv .venv
@@ -21,64 +90,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m scripts.train
 ```
 
-Equivalent commands on Linux/macOS (clean-environment verification is pending):
-
-```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python scripts/create_folds.py
-.venv/bin/python -m scripts.train
-```
-
-The included fold mapping can optionally be regenerated. Training prints five-fold metrics and their mean/sample standard deviation, refits on all labelled sessions, and writes:
-
-- `reports/cv_metrics.csv` and `reports/evaluation.png`: validation results.
-- `outputs/cv_predictions.csv`: one held-out risk score per labelled session; ignored by Git.
-- `models/model.joblib`: the final fitted pipeline and threshold, included in the repository.
-
-### Run the stream locally
-
-From the project root, start Redis and the consumer in one PowerShell terminal:
-
-```powershell
-docker compose up -d redis
-.\.venv\Scripts\python.exe -m scripts.consumer
-```
-
-In another terminal, replay the CSV:
-
-```powershell
-$env:REPLAY_RATE = "100"
-.\.venv\Scripts\python.exe -m scripts.producer
-```
-
-Use the same `REDIS_STREAM` in both terminals. If the producer has already populated that stream, start the consumer directly. A new group starts at `0`, so existing messages are included. The consumer prints `Ready`, progress, rejections, and an idle summary; it stays running to accept more sessions. Stop it with Ctrl+C.
-
-With the supplied CSV, a fresh stream/group/output database should produce **4,422 scored and 8 rejected sessions**. Export a snapshot from another terminal:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.export_results
-docker compose exec redis redis-cli XPENDING sessions scorers
-```
-
-Outputs are `outputs/scored_sessions.sqlite3`, `outputs/scored_sessions.csv`, and `outputs/rejected_sessions.csv`. The scored CSV includes `session_id` and `risk_score`; rejected rows include the reason and raw payload. Pending should reach zero after processing. Configuration comes from shell environment variables in [scripts/config.py](scripts/config.py):
-
-| Variable | Default |
-| --- | --- |
-| `REDIS_URL` | `redis://localhost:6379/0`; the fallback port follows `REDIS_PORT` when set |
-| `REDIS_PORT` | `6379`; also controls the Compose host port |
-| `REDIS_STREAM` | `sessions` |
-| `STREAM_CSV` | `stream_sessions.csv`; relative paths resolve from the project root |
-| `REPLAY_RATE` | `10` rows/second; `0` disables pacing |
-| `MODEL_PATH` | `models/model.joblib` |
-| `OUTPUT_DB` | `outputs/scored_sessions.sqlite3` |
-| `CONSUMER_GROUP` | `scorers` |
-| `CONSUMER_NAME` | `worker-1`; use distinct names for concurrent consumers |
-| `CLAIM_IDLE_MS` | `60000`; pending messages become eligible for reclaim after this idle time |
-
-Paths resolve from the project root. Each producer run appends messages. Output keeps the first outcome per stream/session; preserve the SQLite database together with Redis progress. To rescore an existing stream with another model, use a new group and output database. Set matching `OUTPUT_DB` values for the consumer and exporter when overriding the default.
-
-Run the focused validation and ACK-ordering checks with `python -m unittest discover -s tests -v`; they do not require Redis.
+Training writes `reports/cv_metrics.csv`, `reports/evaluation.png`, `outputs/cv_predictions.csv`, and `models/model.joblib`. Rebuild the application image after changing the artifact. Historical comparison results are read by the notebook rather than retrained by `train.py`.
 
 ## The model
 
@@ -183,4 +195,8 @@ Redis Streams decouples replay from inference and tracks pending deliveries. One
 - **Storage or Redis failure:** an escaping infrastructure error stops the worker. No ACK is sent for an outcome that failed to commit; restart the worker after fixing the failure.
 - **Consumer falls behind:** messages remain in Redis; inspect group lag/pending and reduce replay rate. Stream retention is unbounded in this prototype. Redis uses AOF with a volume; `everysec` persistence still allows recent data loss under abrupt failures.
 
-Before production, add bounded retention/backlog policies, monitoring and alerts, stronger availability/backups, model/schema versioning, drift checks, a cost-based threshold, and load tests. At 100x input rate, measure preprocessing and per-record commit costs before choosing batching or additional workers; a shared database would be needed beyond this single-worker SQLite design. Makefile and clean-environment verification remain unfinished.
+Before production, add bounded retention/backlog policies, monitoring and alerts, stronger availability/backups, model/schema versioning, drift checks, a cost-based threshold, and load tests.
+
+At 100x input rate, benchmark ingestion, preprocessing/inference, and result writes first; that load has not been tested. Depending on the bottleneck, consider batched scoring, additional workers, or a sink supporting concurrent writes. Kafka is an option when partitioned replay, longer event retention, or replicated event storage are requirements; higher input rate alone does not establish the need to replace Redis. Multi-host workers could publish results to a database or an output topic, depending on query and delivery requirements. These are possible next designs, not measured guarantees for this prototype.
+
+The application image bundles shared code and the trained artifact; Compose keeps Redis and SQLite in named volumes and exports CSVs to a host directory.

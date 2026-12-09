@@ -3,10 +3,11 @@
 import csv
 import sqlite3
 
-from scripts.config import OUTPUT_DB
+from scripts.config import EXPORT_DIR, OUTPUT_DB
 
 
 def main():
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(f'{OUTPUT_DB.as_uri()}?mode=ro', uri=True) as database:
         database.execute('BEGIN')
         for status, filename, columns in [
@@ -15,7 +16,7 @@ def main():
         ]:
             cursor = database.execute(f'SELECT {columns} FROM results WHERE status = ? ORDER BY rowid', (status,))
             rows = cursor.fetchall()
-            path = OUTPUT_DB.parent / filename
+            path = EXPORT_DIR / filename
             with path.open('w', encoding='utf-8', newline='') as handle:
                 writer = csv.writer(handle)
                 writer.writerow([column[0] for column in cursor.description])

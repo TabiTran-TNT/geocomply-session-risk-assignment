@@ -17,6 +17,7 @@ if not math.isfinite(REPLAY_RATE) or REPLAY_RATE < 0:
 
 MODEL_PATH = PROJECT_ROOT / os.getenv('MODEL_PATH', 'models/model.joblib')
 OUTPUT_DB = PROJECT_ROOT / os.getenv('OUTPUT_DB', 'outputs/scored_sessions.sqlite3')
+EXPORT_DIR = PROJECT_ROOT / os.getenv('EXPORT_DIR', 'outputs')
 CONSUMER_GROUP = os.getenv('CONSUMER_GROUP', 'scorers')
 CONSUMER_NAME = os.getenv('CONSUMER_NAME', 'worker-1')
 CLAIM_IDLE_MS = int(os.getenv('CLAIM_IDLE_MS', '60000'))

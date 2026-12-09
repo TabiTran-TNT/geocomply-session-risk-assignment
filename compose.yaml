@@ -1,3 +1,24 @@
+x-app: &app
+  build: .
+  init: true
+  environment:
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    REDIS_STREAM: ${REDIS_STREAM:-sessions}
+    REPLAY_RATE: ${REPLAY_RATE:-100}
+    STREAM_CSV: ${STREAM_CSV:-stream_sessions.csv}
+    MODEL_PATH: ${MODEL_PATH:-models/model.joblib}
+    OUTPUT_DB: ${OUTPUT_DB:-/data/scored_sessions.sqlite3}
+    EXPORT_DIR: ${EXPORT_DIR:-outputs}
+    CONSUMER_GROUP: ${CONSUMER_GROUP:-scorers}
+    CONSUMER_NAME: ${CONSUMER_NAME:-worker-1}
+    CLAIM_IDLE_MS: ${CLAIM_IDLE_MS:-60000}
+  volumes:
+    - app_data:/data
+    - ./outputs:/app/outputs
+  depends_on:
+    redis:
+      condition: service_healthy
+
 services:
   redis:
     image: redis:7.4.12-alpine
@@ -17,5 +38,14 @@ services:
       timeout: 3s
       retries: 5
 
+  consumer:
+    <<: *app
+    command: ["python", "-m", "scripts.consumer"]
+
+  producer:
+    <<: *app
+    command: ["python", "-m", "scripts.producer"]
+
 volumes:
   redis_data:
+  app_data:

@@ -1,0 +1,13 @@
+.git
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.env
+.env.*
+outputs
+logs
+notebooks
+reports
+data
+sessions_train.csv
